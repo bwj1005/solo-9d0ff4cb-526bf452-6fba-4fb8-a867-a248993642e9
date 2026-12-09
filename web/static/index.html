@@ -3,16 +3,20 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>管道写端交接排查</title>
+<title>光谱仪入库管道排查台 · 交接与断管试验</title>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <header>
-  <h1>管道写端交接排查</h1>
-  <p class="sub">光谱仪导出程序写一行 <code>B07 OK</code> 后，把报告管道的写端经 Unix 域套接字交给辅助进程；入库端始终在等管道结束。逐步放行，观察每一步的实测状态。</p>
+  <h1>光谱仪入库管道排查台</h1>
+  <p class="sub">光谱仪导出程序与入库端之间靠管道传报告。这里有两个排查试验：<b>写端交接排查</b>逐步放行 <code>SCM_RIGHTS</code> 交接；<b>断管试验</b>复现“入库中途断开、两版导出程序都报 141”，实测丢了多少字节、进程究竟是被 SIGPIPE 杀死还是主动退出 141。</p>
+  <nav class="tabs" role="tablist">
+    <button class="tab active" id="tab-btn-handoff" data-tab="handoff" role="tab" aria-selected="true">管道写端交接排查</button>
+    <button class="tab" id="tab-btn-break" data-tab="break" role="tab" aria-selected="false">断管试验 · 141 的两种死因</button>
+  </nav>
 </header>
 
-<main>
+<main id="view-handoff">
   <section class="controls card">
     <div class="buttons">
       <button id="btn-new" class="primary">新建实验</button>
@@ -73,10 +77,132 @@
   </section>
 </main>
 
+<main id="view-break" hidden>
+  <section class="card bk-controls">
+    <div class="bk-pick">
+      <div class="bk-pick-label">① 选择随附的两版 Linux ELF 导出样例</div>
+      <div class="bk-variants" id="bk-variants">
+        <div class="muted">正在读取样例清单…</div>
+      </div>
+    </div>
+    <div class="bk-pick">
+      <div class="bk-pick-label">② 选择断管方式</div>
+      <div class="bk-modes" id="bk-modes">
+        <label class="bk-option">
+          <input type="radio" name="bk-mode" value="pause" checked>
+          <span class="bk-option-text"><b>暂停读取，看到管道积压后再断开</b>
+            <small>入库端按字节读完 <code>B07 OK</code> 一行（7 字节）后挂起；样例写入恰好 64 字节积压并等待口令。断开时应显示 <b>实读 7</b>、<b>丢失 64</b>。</small>
+          </span>
+        </label>
+        <label class="bk-option">
+          <input type="radio" name="bk-mode" value="direct">
+          <span class="bk-option-text"><b>导出时直接断开入库</b>
+            <small>入库端持续读取，可随时点“断开入库”；丢失字节按断开前一刻 <code>FIONREAD</code> 实测的管道积压计算。</small>
+          </span>
+        </label>
+      </div>
+    </div>
+    <div class="buttons bk-actions">
+      <button id="bk-btn-start" class="primary">③ 开始导出</button>
+      <button id="bk-btn-pause">暂停读取</button>
+      <button id="bk-btn-resume">恢复读取</button>
+      <button id="bk-btn-disconnect" class="danger">④ 断开入库</button>
+      <span class="sep"></span>
+      <button id="bk-btn-run">一键复现暂停场景（7 / 64）</button>
+      <button id="bk-btn-reset" class="ghost">清空结果</button>
+      <span class="bk-status">
+        <span id="bk-session-id" class="mono muted">未开始</span>
+        <span id="bk-overall" class="badge idle">未开始</span>
+      </span>
+    </div>
+    <div id="bk-error" class="error" hidden></div>
+  </section>
+
+  <section class="bk-metrics">
+    <div class="card metric-card read">
+      <div class="metric-label">实读字节数</div>
+      <div class="metric-value" id="bk-read-bytes">0</div>
+      <div class="metric-sub" id="bk-read-sub">入库读取线程实际从管道读走的字节</div>
+    </div>
+    <div class="card metric-card backlog">
+      <div class="metric-label">断开时管道积压</div>
+      <div class="metric-value" id="bk-backlog">—</div>
+      <div class="metric-sub">关闭读端前一刻 FIONREAD 实测（字节）</div>
+    </div>
+    <div class="card metric-card lost">
+      <div class="metric-label">断开时丢掉的未读字节数</div>
+      <div class="metric-value" id="bk-lost">—</div>
+      <div class="metric-sub">读端关闭后内核管道缓冲被丢弃的字节</div>
+    </div>
+  </section>
+
+  <section class="grid bk-grid">
+    <div class="card">
+      <div class="cardhead">
+        <h2>程序怎么退出的 · 实际终止状态</h2>
+        <span class="hint">两版在 shell 里都报 141</span>
+      </div>
+      <dl class="bk-dl">
+        <dt>样例 ELF</dt><dd id="bk-proc-binary" class="mono">—</dd>
+        <dt>进程 PID</dt><dd id="bk-proc-pid" class="mono">—</dd>
+        <dt>wait 解码码</dt><dd id="bk-proc-rc" class="mono">—</dd>
+        <dt>终止方式</dt><dd id="bk-proc-term">—</dd>
+        <dt>信号 / 退出码</dt><dd id="bk-proc-code" class="mono">—</dd>
+        <dt>shell 看到的 $?</dt><dd id="bk-shell-status" class="mono">—</dd>
+      </dl>
+      <div id="bk-verdict" class="bk-verdict idle">完成一次断开后，这里按真实 wait 状态给出判定</div>
+      <details class="bk-stderr">
+        <summary>导出程序 stderr 实测日志</summary>
+        <pre id="bk-stderr" class="body mono">（暂无）</pre>
+      </details>
+    </div>
+
+    <div class="card">
+      <div class="cardhead"><h2>入库端与管道实时状态</h2></div>
+      <dl class="bk-dl">
+        <dt>管道 inode</dt><dd id="bk-inode" class="mono">—</dd>
+        <dt>读取线程</dt><dd id="bk-reader-state">—</dd>
+        <dt>当前阶段</dt><dd id="bk-phase">—</dd>
+      </dl>
+      <div class="bk-meter" aria-hidden="true"><div id="bk-meter-fill"></div></div>
+      <div class="bk-meter-labels">
+        <span>已读 <b id="bk-meter-read" class="mono">0</b></span>
+        <span>积压 <b id="bk-meter-backlog" class="mono">0</b></span>
+      </div>
+      <h3>入库端收到的正文</h3>
+      <pre id="bk-body" class="body mono bk-body-pre">（尚未读取）</pre>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="cardhead"><h2>试验时间线（服务实测事件）</h2></div>
+    <ul id="bk-events" class="bk-events"><li class="muted">暂无事件</li></ul>
+  </section>
+
+  <section class="card">
+    <div class="cardhead"><h2>排查记录</h2><span class="hint">本服务最近的断管试验结果</span></div>
+    <table id="bk-history-table">
+      <thead><tr><th>时间</th><th>样例版本</th><th>方式</th><th>实读</th><th>丢失未读</th><th>实际终止状态</th><th>shell $?</th></tr></thead>
+      <tbody><tr class="empty"><td colspan="7">暂无记录</td></tr></tbody>
+    </table>
+  </section>
+
+  <section class="card bk-explain">
+    <h2>为什么两版都报 141，却不是同一回事</h2>
+    <ul>
+      <li><b>版本一 <code>exporter_sigpipe</code></b>：强制保持 SIGPIPE 默认处置。读端断开后，下一次 <code>write()</code> 时内核直接发 <code>SIGPIPE(13)</code> 把进程终止；<code>wait</code> 状态是 <code>WIFSIGNALED</code>、<code>WTERMSIG=13</code>，shell 把信号死亡翻译成 <code>128+13=141</code>。</li>
+      <li><b>版本二 <code>exporter_exit141</code></b>：启动时忽略 SIGPIPE，<code>write()</code> 得到 <code>EPIPE</code>（Broken pipe）后，程序记录日志并主动 <code>return 141</code>；<code>wait</code> 状态是 <code>WIFEXITED</code>、<code>WEXITSTATUS=141</code>。shell 的 <code>$?</code> 同样显示 141。</li>
+      <li>本页数字全部实测：实读字节由入库读取线程累计；积压在关闭读端前一刻用 <code>FIONREAD</code> ioctl 读取；终止方式由子进程真实 wait 结果解码，不看 shell 的 141 表象。</li>
+      <li>确定性暂停脚本：入库端逐字节读完 <code>B07 OK\n</code> 恰好 <b>7</b> 字节后挂起；样例随后写入恰好 <b>64</b> 字节积压并阻塞等待口令；断开时结果必为 <b>实读 7 / 丢失 64</b>。两个版本的数据字节完全一致，差异只在终止状态。</li>
+    </ul>
+  </section>
+</main>
+
 <footer>
-  <span>样例：<code>sample/report_writer</code>（Linux ELF）· 辅助进程：<code>sample/fd_helper</code> · 状态全部来自 /proc 实测</span>
+  <span>交接样例：<code>sample/report_writer</code> + <code>sample/fd_helper</code>（Linux ELF）· 断管样例：<code>sample/exporter_sigpipe</code>（版本一）与 <code>sample/exporter_exit141</code>（版本二）· 状态全部来自 /proc、FIONREAD 与 wait 实测</span>
 </footer>
 
 <script src="/static/app.js"></script>
+<script src="/static/break.js"></script>
 </body>
 </html>

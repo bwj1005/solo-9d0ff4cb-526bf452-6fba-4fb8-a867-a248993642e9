@@ -5,7 +5,8 @@ FROM gcc:12-bookworm AS builder
 WORKDIR /src
 COPY sample/ ./sample/
 RUN make -C sample clean all && \
-    strip sample/report_writer sample/fd_helper || true
+    strip sample/report_writer sample/fd_helper \
+          sample/exporter_sigpipe sample/exporter_exit141 || true
 
 FROM debian:bookworm-slim AS runtime
 ENV PYTHONUNBUFFERED=1 \
@@ -23,8 +24,10 @@ RUN apt-get update && \
 WORKDIR /app
 COPY web/ ./web/
 COPY sample/*.c sample/Makefile ./sample/
-COPY --from=builder /src/sample/report_writer /src/sample/fd_helper ./sample/
-RUN chmod 0755 sample/report_writer sample/fd_helper
+COPY --from=builder /src/sample/report_writer /src/sample/fd_helper \
+                    /src/sample/exporter_sigpipe /src/sample/exporter_exit141 ./sample/
+RUN chmod 0755 sample/report_writer sample/fd_helper \
+    sample/exporter_sigpipe sample/exporter_exit141
 
 EXPOSE 8080
 HEALTHCHECK --interval=5s --timeout=2s --start-period=2s --retries=5 \

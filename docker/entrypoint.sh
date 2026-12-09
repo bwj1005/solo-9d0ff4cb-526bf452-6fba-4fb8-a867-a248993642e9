@@ -4,7 +4,13 @@
 # mounted) and hand over to the web service.
 set -eu
 cd /app/sample
-if [ ! -x report_writer ] || [ ! -x fd_helper ]; then
+need=""
+for bin in report_writer fd_helper exporter_sigpipe exporter_exit141; do
+    if [ ! -x "$bin" ]; then
+        need="$need $bin"
+    fi
+done
+if [ -n "$need" ]; then
     make all
 fi
 exec python3 /app/web/app.py
